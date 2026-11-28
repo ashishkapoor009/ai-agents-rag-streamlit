@@ -9,9 +9,12 @@ Uses:
 
 from __future__ import annotations
 
+import gzip
 import io
+import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -38,7 +41,7 @@ Rules:
 1. Every factual claim must be directly supported by the excerpts.
 2. Cite the source file and page number inline in your answer using the format [Source: <filename>, Page <page>].
 3. If the excerpts do not contain enough information to answer the question, do NOT guess or use outside knowledge. Instead, reply clearly:
-   "I cannot find that information in the uploaded documents. Please try rephrasing or upload a PDF that covers this topic."
+   "I cannot find that information in the indexed AI Agents books. Please try rephrasing your question or increasing Top-K in the sidebar."
 4. Keep answers clear, well-structured, and concise."""
 
 AI_AGENTS_USER_PROMPT = """DOCUMENT EXCERPTS:
@@ -162,6 +165,72 @@ def build_faiss_index(
         api_key=openai_api_key,
     )
     vectorstore = FAISS.from_documents(chunks, embeddings)
+
+    return IndexedKnowledgeBase(
+        vectorstore=vectorstore,
+        pages=pages,
+        chunks=chunks,
+        file_stats=file_stats,
+    )
+
+
+def save_knowledge_base(kb: IndexedKnowledgeBase, index_dir: str | Path = "faiss_index") -> Path:
+    """Persist the FAISS vector store, raw pages, and file stats to disk."""
+    target = Path(index_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    kb.vectorstore.save_local(str(target))
+
+    payload = {
+        "file_stats": kb.file_stats,
+        "pages": [
+            {"page_content": doc.page_content, "metadata": doc.metadata}
+            for doc in kb.pages
+        ],
+    }
+    with gzip.open(target / "pages.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+
+    return target
+
+
+def load_knowledge_base(
+    openai_api_key: str,
+    index_dir: str | Path = "faiss_index",
+) -> IndexedKnowledgeBase:
+    """Load a pre-built FAISS knowledge base and its raw pages from disk."""
+    target = Path(index_dir)
+    if not (target / "index.faiss").exists() or not (target / "index.pkl").exists():
+        raise FileNotFoundError(
+            f"Pre-built FAISS index not found in '{target}'. Run build_index.py first."
+        )
+
+    embeddings = OpenAIEmbeddings(
+        model=EMBEDDING_MODEL,
+        api_key=openai_api_key,
+    )
+    vectorstore = FAISS.load_local(
+        str(target),
+        embeddings,
+        allow_dangerous_deserialization=True,
+    )
+
+    pages: list[Document] = []
+    file_stats: list[dict[str, Any]] = []
+    pages_file = target / "pages.json.gz"
+    if pages_file.exists():
+        with gzip.open(pages_file, "rt", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        file_stats = payload.get("file_stats", [])
+        pages = [
+            Document(page_content=p["page_content"], metadata=p["metadata"])
+            for p in payload.get("pages", [])
+        ]
+
+    raw_docs = list(getattr(vectorstore.docstore, "_dict", {}).values())
+    chunks = sorted(
+        raw_docs,
+        key=lambda d: int(d.metadata.get("chunk_id", 0)),
+    )
 
     return IndexedKnowledgeBase(
         vectorstore=vectorstore,

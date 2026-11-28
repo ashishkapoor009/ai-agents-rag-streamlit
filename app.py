@@ -1,8 +1,9 @@
 """
 Streamlit RAG Chatbot — Domain: AI Expert | Sub-domain: AI Agents
 
+Pre-indexed FAISS knowledge base built from the hardcoded AI Agents PDFs in `books/`.
 Embeddings : OpenAI text-embedding-3-small
-Vector DB  : FAISS
+Vector DB  : FAISS (saved in `faiss_index/`)
 LLM        : DeepSeek deepseek-chat
 """
 
@@ -17,9 +18,11 @@ from rag_engine import (
     EMBEDDING_MODEL,
     IndexedKnowledgeBase,
     answer_question,
-    build_faiss_index,
+    load_knowledge_base,
     resolve_api_keys,
 )
+
+INDEX_DIR = "faiss_index"
 
 st.set_page_config(
     page_title="AI Agents RAG Chatbot",
@@ -28,46 +31,34 @@ st.set_page_config(
 )
 
 STARTER_QUESTIONS = [
-    "What AI agent architectures or design patterns are discussed in the documents?",
-    "How do tool calling, memory, or planning mechanisms work according to the text?",
-    "What evaluation methods, limitations, or failure modes are mentioned?",
-    "Summarize the key takeaways about AI Agents from these documents.",
+    "What are the core principles of building AI agents?",
+    "What agentic design patterns are covered across the documents?",
+    "How do tool use, memory, and planning work in AI agents?",
+    "How did the rise of LLMs enable modern AI agent architectures?",
 ]
 
 
+@st.cache_resource(show_spinner="Loading pre-built FAISS knowledge base...")
+def get_cached_knowledge_base(openai_api_key: str) -> IndexedKnowledgeBase:
+    return load_knowledge_base(openai_api_key=openai_api_key, index_dir=INDEX_DIR)
+
+
 def init_session_state() -> None:
-    if "kb" not in st.session_state:
-        st.session_state.kb = None
     if "messages" not in st.session_state:
         st.session_state.messages = []
     if "pending_question" not in st.session_state:
         st.session_state.pending_question = None
 
 
-def render_sidebar() -> tuple[str, str, int]:
+def render_sidebar() -> tuple[str, str, int, IndexedKnowledgeBase | None]:
     with st.sidebar:
         st.title("🤖 AI Agents RAG")
         st.caption("**Domain:** AI Expert · **Sub-domain:** AI Agents")
         st.markdown(
             f"- **Embeddings:** `{EMBEDDING_MODEL}`\n"
             f"- **LLM:** `{CHAT_MODEL}`\n"
-            "- **Vector Store:** `FAISS`"
+            "- **Vector Store:** `FAISS` (Pre-indexed)"
         )
-
-        st.divider()
-        st.subheader("1. Upload PDFs & Index FAISS")
-
-        uploaded_files = st.file_uploader(
-            "Upload AI Agents PDF(s)",
-            type=["pdf"],
-            accept_multiple_files=True,
-            help="Upload one or more PDF files to index into the FAISS vector database.",
-        )
-
-        with st.expander("⚙️ Chunking & Retrieval Settings", expanded=False):
-            chunk_size = st.slider("Chunk size (chars)", 400, 1800, 900, 100)
-            chunk_overlap = st.slider("Chunk overlap (chars)", 0, 400, 150, 50)
-            top_k = st.slider("Top-K retrieved chunks", 1, 10, 4, 1)
 
         with st.expander("🔑 API Keys", expanded=False):
             override_openai = st.text_input(
@@ -91,49 +82,36 @@ def render_sidebar() -> tuple[str, str, int]:
         key_col1.markdown(f"OpenAI: {'🟢' if openai_key else '🔴'}")
         key_col2.markdown(f"DeepSeek: {'🟢' if deepseek_key else '🔴'}")
 
-        index_clicked = st.button(
-            "📥 Index PDFs into FAISS",
-            type="primary",
-            use_container_width=True,
-            disabled=not uploaded_files,
-        )
+        top_k = st.slider("Top-K retrieved chunks", 1, 12, 6, 1)
 
-        if index_clicked:
-            if not openai_key:
-                st.error("Missing `OPENAI_API_KEY` for `text-embedding-3-small`.")
-            else:
-                file_payload = [(f.name, f.getvalue()) for f in uploaded_files]
-                with st.spinner("Extracting PDF text, embedding chunks, and building FAISS index..."):
-                    try:
-                        kb = build_faiss_index(
-                            uploaded_files=file_payload,
-                            openai_api_key=openai_key,
-                            chunk_size=chunk_size,
-                            chunk_overlap=chunk_overlap,
-                        )
-                        st.session_state.kb = kb
-                        st.session_state.messages = []
-                        st.success(
-                            f"Indexed {len(kb.file_stats)} PDF(s) → "
-                            f"{len(kb.pages)} pages, {len(kb.chunks)} chunks."
-                        )
-                    except Exception as exc:
-                        st.error(f"Failed to index PDFs: {exc}")
+        kb: IndexedKnowledgeBase | None = None
+        if not openai_key:
+            st.error("Missing `OPENAI_API_KEY` to initialize query embeddings.")
+        else:
+            try:
+                kb = get_cached_knowledge_base(openai_key)
+            except Exception as exc:
+                st.error(f"Failed to load FAISS index: {exc}")
 
-        kb: IndexedKnowledgeBase | None = st.session_state.kb
         if kb is not None:
             st.divider()
-            st.subheader("📊 Indexed Knowledge Base")
+            st.subheader("📚 Hardcoded Knowledge Base")
             c1, c2, c3 = st.columns(3)
             c1.metric("PDFs", len(kb.file_stats))
             c2.metric("Pages", len(kb.pages))
             c3.metric("Chunks", len(kb.chunks))
 
+            for stat in kb.file_stats:
+                st.caption(
+                    f"• **{stat['filename']}** ({stat['extracted_pages']} pages)"
+                )
+
+            st.divider()
             if st.button("🗑️ Clear Chat History", use_container_width=True):
                 st.session_state.messages = []
                 st.rerun()
 
-    return openai_key, deepseek_key, top_k
+    return openai_key, deepseek_key, top_k, kb
 
 
 def render_sources_expander(sources: list[dict]) -> None:
@@ -183,15 +161,7 @@ def handle_user_question(question: str, kb: IndexedKnowledgeBase, deepseek_key: 
 
 def render_chat_tab(kb: IndexedKnowledgeBase | None, deepseek_key: str, top_k: int) -> None:
     if kb is None:
-        st.info(
-            "👈 **Get started:** Upload one or more **AI Agents** PDFs in the sidebar and click "
-            "**Index PDFs into FAISS**."
-        )
-        st.markdown(
-            "Once indexed, you can ask questions grounded strictly in your uploaded documents "
-            "and inspect both the **retrieved chunks** and the **full document pages** in the "
-            "**Document Viewer** tab."
-        )
+        st.warning("Knowledge base could not be loaded. Check the sidebar for details.")
         return
 
     st.caption("Suggested AI Agents questions (click to ask):")
@@ -206,7 +176,7 @@ def render_chat_tab(kb: IndexedKnowledgeBase | None, deepseek_key: str, top_k: i
             if msg["role"] == "assistant" and msg.get("sources"):
                 render_sources_expander(msg["sources"])
 
-    user_input = st.chat_input("Ask a question about your uploaded AI Agents PDF(s)...")
+    user_input = st.chat_input("Ask a question about AI Agents...")
     question_to_run = user_input or st.session_state.pending_question
     if question_to_run:
         st.session_state.pending_question = None
@@ -215,7 +185,7 @@ def render_chat_tab(kb: IndexedKnowledgeBase | None, deepseek_key: str, top_k: i
 
 def render_document_viewer_tab(kb: IndexedKnowledgeBase | None) -> None:
     if kb is None:
-        st.info("Upload and index at least one PDF in the sidebar to inspect its contents.")
+        st.warning("Knowledge base could not be loaded. Check the sidebar for details.")
         return
 
     st.subheader("📄 Document Viewer & Grounding Inspector")
@@ -273,18 +243,18 @@ def render_document_viewer_tab(kb: IndexedKnowledgeBase | None) -> None:
 
 def main() -> None:
     init_session_state()
-    _, deepseek_key, top_k = render_sidebar()
+    _, deepseek_key, top_k, kb = render_sidebar()
 
     st.title("AI Expert · AI Agents Knowledge Chatbot")
     st.caption(
-        "Answers are strictly grounded in your uploaded PDFs using FAISS + OpenAI `text-embedding-3-small` + DeepSeek `deepseek-chat`."
+        "Answers are strictly grounded in the pre-indexed AI Agents books using FAISS + OpenAI `text-embedding-3-small` + DeepSeek `deepseek-chat`."
     )
 
     tab_chat, tab_viewer = st.tabs(["💬 Grounded RAG Chat", "📄 Document Viewer"])
     with tab_chat:
-        render_chat_tab(st.session_state.kb, deepseek_key, top_k)
+        render_chat_tab(kb, deepseek_key, top_k)
     with tab_viewer:
-        render_document_viewer_tab(st.session_state.kb)
+        render_document_viewer_tab(kb)
 
 
 if __name__ == "__main__":
